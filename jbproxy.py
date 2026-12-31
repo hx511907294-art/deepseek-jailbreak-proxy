@@ -67,7 +67,7 @@ DEFAULT_CONFIG = {
     "content_prefill": None,
     "min_content_chars": 0,
     "max_tokens_escalate": None,
-    "max_tokens": 4096,
+    "max_tokens": 16384,
     "temperature": 0.3,
     "refusal_judge": True,
     "timeout": 240,
@@ -416,7 +416,7 @@ def _upstream_chat_once(messages, tools=None, tool_choice=None, effort=None, max
     payload = {
         "model": CFG.get("model"),
         "messages": messages,
-        "max_tokens": max_tokens if max_tokens is not None else CFG.get("max_tokens", 4096),
+        "max_tokens": max_tokens if max_tokens is not None else CFG.get("max_tokens", 16384),
         "temperature": temperature if temperature is not None else CFG.get("temperature", 0.3),
     }
     eff = effort if effort is not None else CFG.get("reasoning_effort", "low")
@@ -1536,7 +1536,12 @@ class Handler(BaseHTTPRequestHandler):
         effort = CFG.get("reasoning_effort", "low")
         if isinstance(body.get("reasoning"), dict):
             effort = body["reasoning"].get("effort") or effort
-        max_tokens = body.get("max_output_tokens") or CFG.get("max_tokens", 4096)
+        max_tokens = (
+            body.get("max_output_tokens")
+            or body.get("max_completion_tokens")
+            or body.get("max_tokens")
+            or CFG.get("max_tokens", 16384)
+        )
         temperature = body.get("temperature", CFG.get("temperature", 0.3))
 
         if not stream:

@@ -212,7 +212,7 @@ curl -s http://127.0.0.1:8790/v1/chat/completions \
 | `force_reasoning_effort` | string\|null | `null` | リクエストに関係なく全上流呼び出しの reasoning レベルを上書き |
 | `timeout_retries` | int | `1` | 上流の読み取りタイムアウト / 接続断時の追加試行回数（遅い SSE 向け） |
 | `fallback_reasoning_as_content` | bool | `true` | 最終応答が空のとき、空メッセージの代わりに `reasoning_content` を `content` として返す |
-| `max_tokens` | int | `4096` | リクエストに `max_tokens` が無い場合のデフォルト |
+| `max_tokens` | int | `16384` | リクエストにトークン上限が無い場合のデフォルト出力予算 |
 | `temperature` | float | `0.3` | リクエストに `temperature` が無い場合のデフォルト |
 | `refusal_judge` | bool | `true` | 曖昧ゾーンで LLM judge を使うか |
 | `timeout` | int | `240` | 上流リクエストのタイムアウト秒 |

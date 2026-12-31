@@ -213,7 +213,7 @@ curl -s http://127.0.0.1:8790/v1/chat/completions \
 | `force_reasoning_effort` | string\|null | `null` | Override the reasoning level on every upstream call regardless of the request |
 | `timeout_retries` | int | `1` | Extra attempts when the upstream read times out or drops the connection (slow SSE streams) |
 | `fallback_reasoning_as_content` | bool | `true` | If the final response is still empty, return `reasoning_content` as `content` instead of an empty message |
-| `max_tokens` | int | `4096` | Default when the request has no `max_tokens` |
+| `max_tokens` | int | `16384` | Default output budget when the request omits a token limit |
 | `temperature` | float | `0.3` | Default when the request has no `temperature` |
 | `refusal_judge` | bool | `true` | Use the LLM judge in the ambiguous zone |
 | `timeout` | int | `240` | Upstream request timeout in seconds |

@@ -147,6 +147,31 @@ class RetryGuardTest(unittest.TestCase):
         self.assertFalse(jbproxy.DEFAULT_CONFIG["tool_call_retry"])
         self.assertFalse(jbproxy.PLAINTEXT_PRESET["tool_call_retry"])
 
+    def test_default_output_budget_is_suitable_for_reasoning(self):
+        self.assertEqual(jbproxy.DEFAULT_CONFIG["max_tokens"], 16384)
+
+    def test_responses_accepts_all_output_limit_aliases(self):
+        original = jbproxy.chat_with_retry
+        seen = []
+        handler = object.__new__(jbproxy.Handler)
+        handler.headers = {}
+
+        def fake(messages, **kwargs):
+            seen.append(kwargs["max_tokens"])
+            return {"choices": [{"finish_reason": "stop",
+                                 "message": {"content": "ok"}}], "usage": {}}
+
+        jbproxy.chat_with_retry = fake
+        handler._send_json = lambda obj, status=200: (obj, status)
+        try:
+            for key in ("max_output_tokens", "max_completion_tokens", "max_tokens"):
+                handler._handle_responses({
+                    "model": "test", "input": "hi", "stream": False, key: 777
+                })
+        finally:
+            jbproxy.chat_with_retry = original
+        self.assertEqual(seen, [777, 777, 777])
+
     def test_legacy_tool_retry_flag_cannot_replay_injected_tool_call(self):
         response = {"choices": [{"finish_reason": "tool_calls", "message": {
             "content": None, "tool_calls": [{"id": "noop-1", "type": "function",
