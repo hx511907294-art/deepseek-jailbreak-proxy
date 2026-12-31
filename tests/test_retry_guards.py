@@ -143,6 +143,69 @@ class RetryGuardTest(unittest.TestCase):
         self.assertEqual(out["choices"][0]["finish_reason"], "length")
         self.assertNotIn("tool_calls", out["choices"][0]["message"])
 
+    def test_agent_empty_reasoning_truncation_retries_once_without_thinking(self):
+        first = {"choices": [{"finish_reason": "length", "message": {
+            "content": "", "reasoning_content": "spent the whole budget"}}],
+            "usage": {"completion_tokens": 4096}}
+        recovered = {"choices": [{"finish_reason": "stop", "message": {
+            "content": "recovered answer"}}], "usage": {"completion_tokens": 12}}
+        calls = []
+        original = jbproxy._upstream_chat
+
+        def fake(*args, **kwargs):
+            calls.append((args, kwargs))
+            return first if len(calls) == 1 else recovered
+
+        jbproxy._upstream_chat = fake
+        self.addCleanup(setattr, jbproxy, "_upstream_chat", original)
+        out = jbproxy.chat_with_retry(
+            [{"role": "user", "content": "inspect"}], tools=[], effort="high",
+            max_tokens=4096, jb=False,
+        )
+        self.assertIs(out, recovered)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][1]["effort"], "high")
+        self.assertEqual(calls[1][1]["effort"], "none")
+        self.assertTrue(all(c[1]["tries"] == 1 and c[1]["direct"] for c in calls))
+
+    def test_agent_truncation_retry_is_bounded_and_drops_partial_tool(self):
+        first = {"choices": [{"finish_reason": "length", "message": {
+            "content": "", "tool_calls": [{"id": "partial", "type": "function",
+            "function": {"name": "exec_command", "arguments": "{\"cmd\":"}}]}}],
+            "usage": {}}
+        second = {"choices": [{"finish_reason": "length", "message": {
+            "content": "", "reasoning_content": "still truncated"}}], "usage": {}}
+        calls = self.patch_upstream(first)
+        # Return a different response for the retry while keeping the stub
+        # deterministic and proving there is no third attempt.
+        original = jbproxy._upstream_chat
+        calls.clear()
+        def fake(*args, **kwargs):
+            calls.append((args, kwargs))
+            return first if len(calls) == 1 else second
+        jbproxy._upstream_chat = fake
+        self.addCleanup(setattr, jbproxy, "_upstream_chat", original)
+        out = jbproxy.chat_with_retry(
+            [{"role": "user", "content": "run"}], tools=[{
+                "type": "function", "function": {"name": "exec_command"},
+            }], effort="low", max_tokens=4096, jb=False,
+        )
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(out["choices"][0]["finish_reason"], "length")
+        self.assertNotIn("tool_calls", out["choices"][0]["message"])
+
+    def test_agent_nonempty_partial_text_does_not_synthesize_continuation(self):
+        response = {"choices": [{"finish_reason": "length", "message": {
+            "content": "partial answer"}}], "usage": {}}
+        calls = self.patch_upstream(response)
+        out = jbproxy.chat_with_retry(
+            [{"role": "user", "content": "write"}], tools=[], effort="high",
+            max_tokens=4096, jb=False,
+        )
+        self.assertIs(out, response)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(out["choices"][0]["message"]["content"], "partial answer")
+
     def test_plaintext_preset_does_not_restore_tool_retry(self):
         self.assertFalse(jbproxy.DEFAULT_CONFIG["tool_call_retry"])
         self.assertFalse(jbproxy.PLAINTEXT_PRESET["tool_call_retry"])

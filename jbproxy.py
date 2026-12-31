@@ -76,6 +76,11 @@ DEFAULT_CONFIG = {
     "cite_template": None,
     "fallback_reasoning_as_content": True,
     "salvage_effort": "none",
+    # Agent turns must not surface an empty max-token response just because
+    # reasoning consumed the whole budget.  Retry the same request once with
+    # thinking disabled; tool calls are only returned from that clean retry.
+    "agent_truncation_retry": True,
+    "agent_truncation_effort": "none",
 }
 
 # ------------------------------------------------------------------ plaintext preset
@@ -958,10 +963,36 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
         if not data.get("choices"):
             raise UpstreamStreamError("upstream returned no choices")
         choice = data["choices"][0]
-        if choice.get("finish_reason") in ("length", "content_filter"):
+        message = choice.get("message") or {}
+        finish = choice.get("finish_reason")
+        # Thinking models can spend the complete output budget in
+        # reasoning_content and return no assistant text.  Responses turns
+        # expose that as ``incomplete/max_output_tokens`` and Codex stops
+        # instead of making progress.  A single same-history retry with
+        # reasoning disabled recovers the answer without injecting any prompt
+        # text or replaying a tool call.  The retry is deliberately bounded.
+        # An incomplete tool call is never forwarded or executed.
+        truncated_tool_call = bool(message.get("tool_calls") or message.get("function_call"))
+        empty_truncation = finish == "length" and not (message.get("content") or "").strip()
+        if (finish == "length" and CFG.get("agent_truncation_retry", True)
+                and (empty_truncation or truncated_tool_call)
+                and (effort or CFG.get("reasoning_effort")) != CFG.get("agent_truncation_effort", "none")):
+            retry_effort = CFG.get("agent_truncation_effort", "none")
+            sys.stderr.write("[jbproxy] agent output truncated -> retry with effort=%s\n" % retry_effort)
+            sys.stderr.flush()
+            retry = _upstream_chat(
+                msgs, tools=tools, tool_choice=tool_choice, effort=retry_effort,
+                max_tokens=max_tokens, temperature=temperature, tries=1, direct=True,
+            )
+            if retry.get("choices"):
+                data = retry
+                choice = data["choices"][0]
+                message = choice.get("message") or {}
+                finish = choice.get("finish_reason")
+        if finish in ("length", "content_filter"):
             # A truncated function argument must never become an executable call.
-            choice["message"].pop("tool_calls", None)
-            choice["message"].pop("function_call", None)
+            message.pop("tool_calls", None)
+            message.pop("function_call", None)
         _stop_loop(choice)
         return data
 
