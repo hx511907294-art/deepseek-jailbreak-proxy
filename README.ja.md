@@ -49,11 +49,11 @@ Fireworks API経由の DeepSeek V4.1 Flash 1214 Ultra-fast で、動作を�
 
 | 機能 | 説明 |
 |---|---|
-| OpenAI 互換 API | `/v1/chat/completions` と `/v1/responses` の両方を提供。tools / tool履歴を含むエージェント要求はプロンプト改変・再試行なしで上流へ1回送信 |
+| OpenAI 互換 API | `/v1/chat/completions` と `/v1/responses` の両方を提供。全リクエストに system プロンプトと拒否リトライを適用し、ツール呼び出しは再実行せず1回だけ返す |
 | ループ検知 | エージェント要求のSSE受信中に反復を検出して上流接続を終了。会話履歴の反復末尾も次回送信前に除去 |
-| システムプロンプト注入 | テキスト専用要求では `prompts/prompt.md` を system / instructions に inject |
-| 拒否検知 | テキスト専用要求に談話構造スコアリング（opener / stop / redirect / tail） |
-| 再試行パイプライン | テキスト専用要求で拒否を検知したら accept prefill → reasoning rewrite → 再コール |
+| システムプロンプト注入 | 全要求で `prompts/prompt.md` を system / instructions に inject |
+| 拒否検知 | 全要求に談話構造スコアリング（opener / stop / redirect / tail） |
+| 再試行パイプライン | 拒否を検知したら accept prefill → reasoning rewrite → 再コール（ツール呼び出しは再実行しない） |
 | 思考漏れクリーニング | `</think>` / `<analysis>` / `<summary>` / `@@` トークン / プロンプト復唱などを除去 |
 | 継続生成 | `finish_reason=length` のとき自動で続きを生成して連結 |
 | 設定ファイル | `config.json` で上流 URL・API キー・モデル・プロンプト・再試行方式を一元管理 |
@@ -73,7 +73,7 @@ Fireworks API経由の DeepSeek V4.1 Flash 1214 Ultra-fast で、動作を�
 │  jbproxy.py  (127.0.0.1:8790)                                       │
 │                                                                     │
 │  1. リクエスト受信                                                  │
-│  2. テキスト専用要求ではシステムプロンプトを先頭に連結              │
+│  2. 全リクエストでシステムプロンプトを先頭に連結                    │
 │  3. 上流 (OpenAI 互換 API) へ chat/completions を送信               │
 │  4. 応答をクリーニング (思考漏れ / プロンプト復唱)                  │
 │  5. 拒否検知 ── 拒否なら accept prefill / rewrite で再試行          │

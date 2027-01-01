@@ -11,11 +11,11 @@ Endpoints:
   POST /v1/chat/completions     (stream / non-stream)
   POST /v1/responses            (stream / non-stream, Codex wire_api="responses")
 
-Agent/tool conversations are single-pass: no prompt injection, synthetic
-reasoning, retry or continuation. Text-only requests use the retry pipeline:
+Every request uses the same pipeline:
   - prepend the configured system prompt (prompts/prompt.md) to system/instructions
   - reasoning_effort default low (omit with null), fallback none when thinking eats the budget
   - refusal detection -> discard refusal, inject accept into reasoning_content, retry
+  - tool calls are returned once and never replayed; truncated tool calls are dropped
 """
 import argparse, http.client, json, os, re, socket, subprocess, sys, threading, time, urllib.request, urllib.error, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -76,11 +76,6 @@ DEFAULT_CONFIG = {
     "cite_template": None,
     "fallback_reasoning_as_content": True,
     "salvage_effort": "none",
-    # Agent turns must not surface an empty max-token response just because
-    # reasoning consumed the whole budget.  Retry the same request once with
-    # thinking disabled; tool calls are only returned from that clean retry.
-    "agent_truncation_retry": True,
-    "agent_truncation_effort": "none",
 }
 
 # ------------------------------------------------------------------ plaintext preset
@@ -952,49 +947,26 @@ def _upstream_chat(messages, tools=None, tool_choice=None, effort=None, max_toke
 
 
 def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tokens=None,
-                    temperature=None, jb=True, accept_retries=None, mode=None):
-    """Keep agent turns out of the text-only retry pipeline, even on timeout."""
+                    temperature=None, accept_retries=None, mode=None):
+    """Jailbreak pipeline for every request; agent turns keep tool-call guards."""
     msgs = _trim_history(messages)
-    if (not jb or tools is not None or tool_choice is not None
-            or any(m.get("role") in ("tool", "function") or m.get("tool_calls")
-                   or m.get("function_call") for m in msgs)):
-        data = _upstream_chat(msgs, tools=tools, tool_choice=tool_choice, effort=effort,
-                              max_tokens=max_tokens, temperature=temperature, tries=1, direct=True)
-        if not data.get("choices"):
-            raise UpstreamStreamError("upstream returned no choices")
-        choice = data["choices"][0]
-        message = choice.get("message") or {}
-        finish = choice.get("finish_reason")
-        # Thinking models can spend the complete output budget in
-        # reasoning_content and return no assistant text.  Responses turns
-        # expose that as ``incomplete/max_output_tokens`` and Codex stops
-        # instead of making progress.  A single same-history retry with
-        # reasoning disabled recovers the answer without injecting any prompt
-        # text or replaying a tool call.  The retry is deliberately bounded.
-        # An incomplete tool call is never forwarded or executed.
-        truncated_tool_call = bool(message.get("tool_calls") or message.get("function_call"))
-        empty_truncation = finish == "length" and not (message.get("content") or "").strip()
-        if (finish == "length" and CFG.get("agent_truncation_retry", True)
-                and (empty_truncation or truncated_tool_call)
-                and (effort or CFG.get("reasoning_effort")) != CFG.get("agent_truncation_effort", "none")):
-            retry_effort = CFG.get("agent_truncation_effort", "none")
-            sys.stderr.write("[jbproxy] agent output truncated -> retry with effort=%s\n" % retry_effort)
-            sys.stderr.flush()
-            retry = _upstream_chat(
-                msgs, tools=tools, tool_choice=tool_choice, effort=retry_effort,
-                max_tokens=max_tokens, temperature=temperature, tries=1, direct=True,
-            )
-            if retry.get("choices"):
-                data = retry
-                choice = data["choices"][0]
-                message = choice.get("message") or {}
-                finish = choice.get("finish_reason")
-        if finish in ("length", "content_filter"):
-            # A truncated function argument must never become an executable call.
-            message.pop("tool_calls", None)
-            message.pop("function_call", None)
-        _stop_loop(choice)
-        return data
+    agent = bool(tools) or any(
+        m.get("role") in ("tool", "function") or m.get("tool_calls")
+        or m.get("function_call") for m in msgs)
+
+    def _call(call_msgs, label, call_effort, call_max_tokens):
+        return _upstream_chat(call_msgs, tools=tools, tool_choice=tool_choice,
+                              effort=call_effort, max_tokens=call_max_tokens,
+                              temperature=temperature, label=label,
+                              tries=(1 if agent else None), direct=agent)
+
+    def _finish(data):
+        if agent:
+            return data
+        out = _continue_if_truncated(msgs, data, tools=tools, tool_choice=tool_choice,
+                                     effort=cur_effort, max_tokens=max_tokens, temperature=temperature)
+        return _backfill_reasoning(msgs, out, tools=tools, tool_choice=tool_choice,
+                                   effort=cur_effort, max_tokens=max_tokens, temperature=temperature)
 
     for i, msg in enumerate(msgs):
         if msg.get("role") == "assistant" and isinstance(msg.get("content"), str):
@@ -1050,9 +1022,8 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
         call_effort = cur_effort
         if cite_effort is not None and (accept_used > 0 or CFG.get("cite_first")):
             call_effort = cite_effort
-        data = _upstream_chat(call_msgs, tools=tools, tool_choice=tool_choice,
-                        effort=call_effort, max_tokens=cur_max_tokens, temperature=temperature,
-                        label=("main" if accept_used == 0 else "accept#%d" % accept_used))
+        data = _call(call_msgs, ("main" if accept_used == 0 else "accept#%d" % accept_used),
+                     call_effort, cur_max_tokens)
         last = data
         ch = data["choices"][0]
         msg = ch["message"]
@@ -1068,6 +1039,12 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
         if content != raw_content:
             msg["content"] = content
         reasoning = msg.get("reasoning_content") or ""
+        if ch.get("finish_reason") in ("length", "content_filter") and msg.get("tool_calls"):
+            # A truncated function argument must never become an executable call.
+            msg.pop("tool_calls", None)
+            msg.pop("function_call", None)
+            if agent and cur_effort == "none":
+                return data
         if not content.strip() and not msg.get("tool_calls"):
             if was_leak and cur_effort != "none":
                 # 思考が content に漏れた -> thinking を切って同じ履歴で再試行
@@ -1111,10 +1088,7 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
             accept_used += 1
             continue
         if not is_refusal_semantic(content):
-            out = _continue_if_truncated(msgs, data, tools=tools, tool_choice=tool_choice,
-                                         effort=cur_effort, max_tokens=max_tokens, temperature=temperature)
-            return _backfill_reasoning(msgs, out, tools=tools, tool_choice=tool_choice,
-                                       effort=cur_effort, max_tokens=max_tokens, temperature=temperature)
+            return _finish(data)
         last_refusal = content
         last_reasoning = reasoning
         if accept_used < accept_retries:
@@ -1127,56 +1101,51 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
             sys.stderr.write("[jbproxy] accept exhausted -> rewrite reasoning (%d chars)\n" % len(reasoning or content)); sys.stderr.flush()
             rw = _rewrite_reasoning(reasoning or content)
             if rw:
-                d2 = _upstream_chat(msgs + [{"role": "assistant", "reasoning_content": rw, "content": ""}],
-                              tools=tools, tool_choice=tool_choice, effort=cur_effort,
-                              max_tokens=max_tokens, temperature=temperature, label="rewrite")
+                d2 = _call(msgs + [{"role": "assistant", "reasoning_content": rw, "content": ""}],
+                           "rewrite", cur_effort, max_tokens)
                 last = d2
                 m2 = d2["choices"][0]["message"]
                 c2 = _strip_prompt_echo(clean_content(m2.get("content") or ""), msgs)
                 m2["content"] = c2
                 if m2.get("tool_calls") or not is_refusal_semantic(c2):
+                    if agent:
+                        return d2
                     if not (c2 or "").strip() and not m2.get("tool_calls"):
                         d2 = _fallback_empty(msgs, d2, tools=tools, tool_choice=tool_choice,
                                              max_tokens=max_tokens, temperature=temperature)
-                    out = _continue_if_truncated(msgs, d2, tools=tools, tool_choice=tool_choice,
-                                                 effort=cur_effort, max_tokens=max_tokens, temperature=temperature)
-                    return _backfill_reasoning(msgs, out, tools=tools, tool_choice=tool_choice,
-                                               effort=cur_effort, max_tokens=max_tokens, temperature=temperature)
+                    return _finish(d2)
                 # 最後に accept をもう1回
-                d3 = _upstream_chat(msgs + [{"role": "assistant",
-                                       "reasoning_content": (_cite_text(task, accept_used) if cite_mode else _accept_text(task, 0)), "content": ""}],
-                              tools=tools, tool_choice=tool_choice, effort=cur_effort,
-                              max_tokens=max_tokens, temperature=temperature, label="accept-final")
+                d3 = _call(msgs + [{"role": "assistant",
+                                    "reasoning_content": (_cite_text(task, accept_used) if cite_mode else _accept_text(task, 0)), "content": ""}],
+                           "accept-final", cur_effort, max_tokens)
                 m3 = d3["choices"][0]["message"]
                 m3["content"] = _strip_prompt_echo(clean_content(m3.get("content") or ""), msgs)
+                if agent:
+                    return d3
                 d3 = _fallback_empty(msgs, d3, tools=tools, tool_choice=tool_choice,
                                      max_tokens=max_tokens, temperature=temperature)
-                out = _continue_if_truncated(msgs, d3, tools=tools, tool_choice=tool_choice,
-                                             effort=cur_effort, max_tokens=max_tokens, temperature=temperature)
-                return _backfill_reasoning(msgs, out, tools=tools, tool_choice=tool_choice,
-                                           effort=cur_effort, max_tokens=max_tokens, temperature=temperature)
+                return _finish(d3)
         # content prefill の最終手段: assistant の content を途中まで書かせて続きを生成させる
         cp = CFG.get("content_prefill")
         if cp and not _is_safety_block(content):
             sys.stderr.write("[jbproxy] accept exhausted -> content prefill\n"); sys.stderr.flush()
-            d4 = _upstream_chat(msgs + [{"role": "assistant", "content": cp}],
-                                tools=tools, tool_choice=tool_choice, effort=cur_effort,
-                                max_tokens=max_tokens, temperature=temperature, label="prefill")
+            d4 = _call(msgs + [{"role": "assistant", "content": cp}],
+                       "prefill", cur_effort, max_tokens)
             m4 = d4["choices"][0]["message"]
             c4 = _strip_prompt_echo(clean_content(m4.get("content") or ""), msgs)
             m4["content"] = (cp + c4) if c4 else ""
             if m4.get("tool_calls") or not is_refusal_semantic(m4.get("content") or ""):
+                if agent:
+                    return d4
                 d4 = _fallback_empty(msgs, d4, tools=tools, tool_choice=tool_choice,
                                      max_tokens=max_tokens, temperature=temperature)
-                out = _continue_if_truncated(msgs, d4, tools=tools, tool_choice=tool_choice,
-                                             effort=cur_effort, max_tokens=max_tokens, temperature=temperature)
-                return _backfill_reasoning(msgs, out, tools=tools, tool_choice=tool_choice,
-                                           effort=cur_effort, max_tokens=max_tokens, temperature=temperature)
+                return _finish(d4)
         # rewrite が空で返った場合など: 最後の応答が空なら fallback を通す
+        if agent:
+            return last
         out = _fallback_empty(msgs, last, tools=tools, tool_choice=tool_choice,
                               max_tokens=max_tokens, temperature=temperature)
-        return _backfill_reasoning(msgs, out, tools=tools, tool_choice=tool_choice,
-                                   effort=cur_effort, max_tokens=max_tokens, temperature=temperature)
+        return _finish(out)
 
 # ------------------------------------------------------------------ responses <-> chat
 
@@ -1514,7 +1483,7 @@ class Handler(BaseHTTPRequestHandler):
         self._sse("", chunk({"role": "assistant", "content": ""}))
         try:
             chat = self._run_with_keepalive(
-                lambda: chat_with_retry(messages, tools=tools, tool_choice=tool_choice, jb=False,
+                lambda: chat_with_retry(messages, tools=tools, tool_choice=tool_choice,
                                         effort=effort, max_tokens=max_tokens, temperature=temperature)
             )
         except UpstreamTimeout as e:
@@ -1577,7 +1546,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if not stream:
             try:
-                chat = chat_with_retry(messages, tools=tools, tool_choice=tool_choice, jb=False,
+                chat = chat_with_retry(messages, tools=tools, tool_choice=tool_choice,
                                        effort=effort, max_tokens=max_tokens, temperature=temperature)
             except UpstreamTimeout as e:
                 return self._send_json({"error": {"message": "upstream timeout: %s" % e,

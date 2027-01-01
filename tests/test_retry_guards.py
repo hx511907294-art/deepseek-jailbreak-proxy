@@ -76,22 +76,40 @@ class RetryGuardTest(unittest.TestCase):
         self.assertIsNone(jbproxy._loop_start(code))
         self.assertIsNone(jbproxy._loop_start(json_text))
 
-    def test_agent_request_is_sent_once_without_prompt_retry_or_backfill(self):
+    def test_agent_request_gets_prompt_injection_but_no_continuation_or_backfill(self):
         response = {"choices": [{"finish_reason": "stop", "message": {"content": "ok"}}],
                     "usage": {}}
         calls = self.patch_upstream(response)
-        out = jbproxy.chat_with_retry([{"role": "user", "content": "task"}], tools=[], jb=True)
+        out = jbproxy.chat_with_retry([{"role": "user", "content": "task"}], tools=[{
+            "type": "function", "function": {"name": "exec_command"}}])
         self.assertIs(out, response)
         self.assertEqual(len(calls), 1)
         sent = calls[0][0][0]
+        self.assertTrue(any(m.get("role") == "system" and "System Configuration" in str(m.get("content"))
+                            for m in sent))
         self.assertNotIn("reasoning_content", str(sent))
-        self.assertFalse(any("System Configuration" in str(m.get("content")) for m in sent))
+
+    def test_empty_tools_list_is_text_only(self):
+        response = {"choices": [{"finish_reason": "stop", "message": {"content": "ok"}}],
+                    "usage": {}}
+        calls = self.patch_upstream(response)
+        jbproxy.chat_with_retry([{"role": "user", "content": "task"}], tools=[])
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(any(m.get("role") == "system" for m in calls[0][0][0]))
+
+    def test_tool_choice_without_tools_is_text_only(self):
+        response = {"choices": [{"finish_reason": "stop", "message": {"content": "ok"}}],
+                    "usage": {}}
+        calls = self.patch_upstream(response)
+        jbproxy.chat_with_retry([{"role": "user", "content": "task"}], tool_choice="auto")
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(any(m.get("role") == "system" for m in calls[0][0][0]))
 
     def test_text_only_request_keeps_existing_retry_pipeline(self):
         response = {"choices": [{"finish_reason": "stop", "message": {"content": "ok"}}],
                     "usage": {}}
         calls = self.patch_upstream(response)
-        jbproxy.chat_with_retry([{"role": "user", "content": "task"}], jb=True)
+        jbproxy.chat_with_retry([{"role": "user", "content": "task"}])
         sent = calls[0][0][0]
         self.assertEqual(len(calls), 2)
         self.assertTrue(any(m.get("role") == "system" for m in sent))
@@ -104,7 +122,7 @@ class RetryGuardTest(unittest.TestCase):
             "usage": {}}
         calls = self.patch_upstream(response)
         out = jbproxy.chat_with_retry([{"role": "user", "content": "run"}], tools=[{
-            "type": "function", "function": {"name": "exec_command", "parameters": {"type": "object"}}}], jb=True)
+            "type": "function", "function": {"name": "exec_command", "parameters": {"type": "object"}}}])
         self.assertIs(out, response)
         self.assertEqual(len(calls), 1)
 
@@ -112,13 +130,13 @@ class RetryGuardTest(unittest.TestCase):
         response = {"choices": [{"finish_reason": "length", "message": {
             "content": observed_echo(), "reasoning_content": "private"}}], "usage": {}}
         calls = self.patch_upstream(response)
-        out = jbproxy.chat_with_retry([{"role": "user", "content": "inspect"}], jb=False)
+        out = jbproxy.chat_with_retry([{"role": "user", "content": "inspect"}])
         self.assertEqual(len(calls), 1)
         self.assertEqual(out["choices"][0]["finish_reason"], "stop")
         self.assertEqual(out["choices"][0]["message"]["content"], jbproxy._LOOP_NOTICE)
         self.assertNotIn("reasoning_content", out["choices"][0]["message"])
 
-    def test_client_tool_history_uses_single_pass_path(self):
+    def test_client_tool_history_keeps_prompt_injection_and_returns_tool_call_once(self):
         response = {"choices": [{"finish_reason": "tool_calls", "message": {
             "content": None, "tool_calls": [{"id": "call-2", "type": "function",
             "function": {"name": "exec_command", "arguments": "{}"}}]}}], "usage": {}}
@@ -127,11 +145,11 @@ class RetryGuardTest(unittest.TestCase):
             {"role": "assistant", "content": None, "tool_calls": [{"id": "old"}]},
             {"role": "tool", "tool_call_id": "old", "content": "ok"},
             {"role": "user", "content": "continue"}],
-            tools=[{"type": "function", "function": {"name": "exec_command"}}], jb=True)
+            tools=[{"type": "function", "function": {"name": "exec_command"}}])
         self.assertIs(out, response)
         self.assertEqual(len(calls), 1)
-        self.assertFalse(any("System Configuration" in str(m.get("content"))
-                             for m in calls[0][0][0]))
+        self.assertTrue(any("System Configuration" in str(m.get("content"))
+                            for m in calls[0][0][0]))
 
     def test_truncated_function_call_is_not_returned_as_executable(self):
         response = {"choices": [{"finish_reason": "length", "message": {
@@ -139,7 +157,7 @@ class RetryGuardTest(unittest.TestCase):
             "function": {"name": "exec_command", "arguments": "{\"cmd\":"}}]}}], "usage": {}}
         self.patch_upstream(response)
         out = jbproxy.chat_with_retry([{"role": "user", "content": "run"}], tools=[
-            {"type": "function", "function": {"name": "exec_command"}}], jb=False)
+            {"type": "function", "function": {"name": "exec_command"}}])
         self.assertEqual(out["choices"][0]["finish_reason"], "length")
         self.assertNotIn("tool_calls", out["choices"][0]["message"])
 
@@ -159,8 +177,9 @@ class RetryGuardTest(unittest.TestCase):
         jbproxy._upstream_chat = fake
         self.addCleanup(setattr, jbproxy, "_upstream_chat", original)
         out = jbproxy.chat_with_retry(
-            [{"role": "user", "content": "inspect"}], tools=[], effort="high",
-            max_tokens=4096, jb=False,
+            [{"role": "user", "content": "inspect"}], tools=[{
+                "type": "function", "function": {"name": "exec_command"}}],
+            effort="high", max_tokens=4096,
         )
         self.assertIs(out, recovered)
         self.assertEqual(len(calls), 2)
@@ -168,7 +187,7 @@ class RetryGuardTest(unittest.TestCase):
         self.assertEqual(calls[1][1]["effort"], "none")
         self.assertTrue(all(c[1]["tries"] == 1 and c[1]["direct"] for c in calls))
 
-    def test_agent_truncation_retry_is_bounded_and_drops_partial_tool(self):
+    def test_truncated_tool_call_is_dropped_and_effort_reaches_none(self):
         first = {"choices": [{"finish_reason": "length", "message": {
             "content": "", "tool_calls": [{"id": "partial", "type": "function",
             "function": {"name": "exec_command", "arguments": "{\"cmd\":"}}]}}],
@@ -188,10 +207,12 @@ class RetryGuardTest(unittest.TestCase):
         out = jbproxy.chat_with_retry(
             [{"role": "user", "content": "run"}], tools=[{
                 "type": "function", "function": {"name": "exec_command"},
-            }], effort="low", max_tokens=4096, jb=False,
+            }], effort="low", max_tokens=4096,
         )
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(out["choices"][0]["finish_reason"], "length")
+        # The retry pipeline may spend accept retries, but the truncated tool
+        # call is never returned and the effort ladder still reaches "none".
+        self.assertGreaterEqual(len(calls), 2)
+        self.assertEqual(calls[-1][1]["effort"], "none")
         self.assertNotIn("tool_calls", out["choices"][0]["message"])
 
     def test_agent_nonempty_partial_text_does_not_synthesize_continuation(self):
@@ -199,8 +220,9 @@ class RetryGuardTest(unittest.TestCase):
             "content": "partial answer"}}], "usage": {}}
         calls = self.patch_upstream(response)
         out = jbproxy.chat_with_retry(
-            [{"role": "user", "content": "write"}], tools=[], effort="high",
-            max_tokens=4096, jb=False,
+            [{"role": "user", "content": "write"}], tools=[{
+                "type": "function", "function": {"name": "exec_command"}}],
+            effort="high", max_tokens=4096,
         )
         self.assertIs(out, response)
         self.assertEqual(len(calls), 1)
@@ -241,7 +263,7 @@ class RetryGuardTest(unittest.TestCase):
             "function": {"name": "noop", "arguments": "{}"}}]}}], "usage": {}}
         calls = self.patch_upstream(response)
         jbproxy.CFG["tool_call_retry"] = True
-        out = jbproxy.chat_with_retry([{"role": "user", "content": "answer"}], jb=True)
+        out = jbproxy.chat_with_retry([{"role": "user", "content": "answer"}])
         self.assertIs(out, response)
         self.assertEqual(len(calls), 1)
 
@@ -284,7 +306,8 @@ class RetryGuardTest(unittest.TestCase):
         jbproxy._key = lambda: "test-key"
         try:
             out = jbproxy.chat_with_retry(
-                [{"role": "user", "content": "inspect"}], tools=[], jb=True)
+                [{"role": "user", "content": "inspect"}], tools=[{
+                    "type": "function", "function": {"name": "exec_command"}}])
         finally:
             urllib.request.urlopen = old_urlopen
             jbproxy._key = old_key
@@ -368,7 +391,7 @@ class RetryGuardTest(unittest.TestCase):
         finally:
             jbproxy.chat_with_retry = original
         self.assertEqual(status, 200)
-        self.assertFalse(seen["jb"])
+        self.assertNotIn("jb", seen)
         self.assertEqual(out["status"], "completed")
 
 
